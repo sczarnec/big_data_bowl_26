@@ -1,6 +1,6 @@
 ---
-title: "Big Data Bowl 26"
-output: html_document
+title: "Big Data Bowl 26 README"
+output: github_document
 date: "2026-01-04"
 ---
 
