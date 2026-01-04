@@ -453,7 +453,7 @@ def feat_deriv(df):
 
 
 
-    # [11] compute changes in position (speed) over intervals of 1, 5, 10 for Xs and Ys
+    # [11] compute changes in position (speed) and speed (accel) over intervals of 1, 5, 10 for Xs and Ys
 
     per_list = [1, 5, 10]
     max_n = max(per_list)
@@ -469,6 +469,8 @@ def feat_deriv(df):
     xy_cols.remove("x_anchor")
     xy_cols.remove("y_anchor")
 
+
+    # speed
     for c in xy_cols:
 
         diffs = {}
@@ -490,6 +492,122 @@ def feat_deriv(df):
             out[pos == 0] = 0.0
 
             new_df[new_name] = out
+
+
+    pos = new_df.groupby(keys).cumcount()
+
+    speed_cols = new_df.filter(regex="delt1$").columns.tolist()
+
+
+    # acceleration
+    for c in speed_cols:
+        
+        diffs = {}
+        for k in range(1, max_n + 1):
+           
+            diffs[k] = new_df.groupby(keys)[c].diff(k)
+
+        for n in per_list:
+            new_name = f"{c}_accel{n}"
+
+            
+            offset = np.minimum(pos, n)
+
+            
+            out = pd.Series(np.nan, index=new_df.index)
+
+            
+            for k in range(1, n + 1):
+                mask = offset == k
+                
+                out[mask] = diffs[k][mask] / float(k)
+
+            
+            out[pos == 0] = 0.0
+
+            new_df[new_name] = out
+
+
+    new_df = new_df.copy()
+
+
+
+
+
+    # [12] estimate final time step based on the physics we know
+    # includes displacement and curvature metrics
+
+    keys = ["game_id", "play_id", "nfl_id"]
+
+    new_df["max_frame_id"] = (
+        new_df
+        .groupby(keys)["frame_id"]
+        .transform("max")
+    )
+
+    new_df["frames_from_final_pred"] = new_df["max_frame_id"] + new_df["num_frames_output"] - new_df["frame_id"]
+
+
+
+    ntdf_cols = new_df.columns
+    xy_cols_for_calc = ntdf_cols[
+        ntdf_cols.str.match(r'^[xy]_') &
+        ~ntdf_cols.str.contains("ball_land") &
+        ntdf_cols.str.contains("cent")
+    ].sort_values().tolist()
+    keys_for_calc = [col[:-5] for col in xy_cols_for_calc]
+    speed_cols_for_calc = new_df.filter(regex="delt5$").columns.sort_values().tolist()
+    accel_cols_for_calc = new_df.filter(regex="accel5$").columns.sort_values().tolist()
+    feattype_specific_physics = {k: [x, y, z] for k, x, y, z in zip(keys_for_calc, xy_cols_for_calc, speed_cols_for_calc, accel_cols_for_calc)}
+    for key, value in feattype_specific_physics.items():
+        new_colname = f"{key}_future_est"
+        xy_col = value[0]
+        speed_col = value[1]
+        accel_col = value[2]
+        new_df[new_colname] = new_df[xy_col] + new_df[speed_col] * new_df["frames_from_final_pred"] + 0.5 * new_df[accel_col] * new_df["frames_from_final_pred"]**2
+    suffix = "_future_est"
+    for key, value_list in feattype_specific_physics.items():
+        value_list.append(f"{key}{suffix}")
+
+
+    x_filt_cols = {k: v for k, v in feattype_specific_physics.items() if k.startswith("x")}
+    x_filt_cols = {k[2:]: v for k, v in x_filt_cols.items()}
+    y_filt_cols = {k: v for k, v in feattype_specific_physics.items() if k.startswith("y")}
+    y_filt_cols = {k[2:]: v for k, v in y_filt_cols.items()}
+    all_filt_keys = set(x_filt_cols) | set(y_filt_cols)
+
+    all_filt_comb = {
+        k: (x_filt_cols.get(k, []) + y_filt_cols.get(k, []))
+        for k in all_filt_keys
+    }
+    all_filt_comb["focal"] = all_filt_comb.pop("")
+
+
+    for key, value in all_filt_comb.items():
+
+        x_val = value[0]
+        x_speed = value[1]
+        x_accel = value[2]
+        x_future = value[3]
+        y_val = value[4]
+        y_speed = value[5]
+        y_accel = value[6]
+        y_future = value[7]
+
+        # displacement from that estimated timestep from current spot
+        disp_colname = f"{key}_future_est_disp"
+        new_df[disp_colname] = np.sqrt(
+            (new_df[x_future] - new_df[x_val])**2 +
+            (new_df[y_future] - new_df[y_val])**2
+        )
+
+        # current curvature
+        curv_colname = f"{key}_curvature"
+        new_df[curv_colname] = np.abs(
+            new_df[x_speed] * new_df[y_accel] - new_df[y_speed] * new_df[x_accel]
+        ) / ((new_df[x_speed]**2 + new_df[y_speed]**2)**1.5).replace(0, np.nan)
+
+        new_df[curv_colname] = new_df[curv_colname].fillna(0.0)
 
     return new_df, tmp_df
 
@@ -1155,8 +1273,8 @@ def train_model_once(new_data):
         opt = torch.optim.Adam(model.parameters(), lr=LR, weight_decay=WEIGHT_DECAY)
 
         # learning rate scheduling
-        scheduler1 = ConstantLR(opt, factor=1.0, total_iters=15)  # LR = 1e-3 for epochs 1-10
-        scheduler2 = CosineAnnealingLR(opt, T_max=16, eta_min=1e-6)  # decay over epochs 11-30
+        scheduler1 = ConstantLR(opt, factor=1.0, total_iters=15)
+        scheduler2 = CosineAnnealingLR(opt, T_max=16, eta_min=1e-6)
         scheduler = SequentialLR(opt, schedulers=[scheduler1, scheduler2], milestones=[25])
     
         # iterate over the epochs
